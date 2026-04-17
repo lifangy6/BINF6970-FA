@@ -1,0 +1,13 @@
+"","V1"
+"N patients",92
+"Deaths (events)",11
+"Censored",81
+"Median follow-up (days)",10.5
+"Mean age (years)",66.5
+"Male (%)",50
+"Age ≥60 (%)",66.3
+"ICU admission (%)",35.9
+"Intubation (%)",20.7
+"Diabetes (%)",38
+"Hypertension (%)",51.1
+"Median IL-6 (pg/mL)",33.9

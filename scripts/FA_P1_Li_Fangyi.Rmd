@@ -1,0 +1,596 @@
+---
+title: "BINF6970 Final Assignment — Problem 1: Predicting Frailty Status in Aging Populations"
+author: "Fangyi Li"
+date: "2026-04-17"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    df_print: kable
+    fig_caption: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+
+# Create output directories if they do not exist
+dir.create(here::here("figures"), showWarnings = FALSE)
+dir.create(here::here("results"),  showWarnings = FALSE)
+
+# Helper: save a data frame as CSV to results/ and return a styled kable for display
+save_table <- function(df, filename, caption = NULL) {
+  write.csv(df, here::here("results", filename), row.names = FALSE)
+  kableExtra::kable_styling(
+    knitr::kable(df, caption = caption),
+    bootstrap_options = c("striped", "hover"),
+    full_width = FALSE
+  )
+}
+
+# Helper: save a ggplot to figures/ and print it inline.
+# Width and height are passed directly; no chunk-level fig.width/fig.height needed.
+save_fig <- function(plot, filename, width = 9, height = 5) {
+  ggplot2::ggsave(here::here("figures", filename), plot = plot,
+                  width = width, height = height, dpi = 300)
+  # Set current chunk dimensions to match saved file so inline rendering agrees
+  knitr::opts_current$set(fig.width = width, fig.height = height)
+  print(plot)
+}
+```
+
+# 1. Introduction
+
+This analysis uses data from the Canadian Longitudinal Study on Aging (CLSA) to develop and compare machine learning models for predicting frailty status (Frail vs. Non-frail) in older adults. Each participant is described by 30 clinical and proteomic predictors (X1–X30). Five model families are evaluated: elastic net (encompassing Lasso and Ridge), k-nearest neighbours (KNN), a fully grown classification tree (CART), a support vector machine (SVM), and a random forest. All models are trained on `trainset.csv` and evaluated on the held-out `testset.csv`. Quadratic effects of all covariates are also explored to assess whether non-linear covariate contributions improve frailty prediction.
+
+---
+
+# 2. Data Loading and Exploration
+
+```{r load-data}
+library(here)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(glmnet)
+library(caret)
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(e1071)
+library(pROC)
+library(knitr)
+library(kableExtra)
+library(patchwork)
+
+set.seed(1092229)
+
+# Predictor names — defined early so available to all chunks
+pred_names <- paste0("X", 1:30)
+
+# Load data
+train <- read.csv(here("data", "trainset.csv"), stringsAsFactors = TRUE)
+test  <- read.csv(here("data", "testset.csv"),  stringsAsFactors = TRUE)
+
+# Rename "Non-frail" -> "Non_frail" so factor levels are valid R variable names.
+# This is required by caret's twoClassSummary, which creates probability columns
+# named after factor levels; hyphens in column names cause internal errors.
+# Level ordering: Non_frail first (= baseline in logistic/elastic net),
+#                 Frail second  (= positive class in confusionMatrix/twoClassSummary).
+levels(train$status) <- c("Non_frail", "Frail")
+levels(test$status)  <- c("Non_frail", "Frail")
+
+cat("Training set:", nrow(train), "observations,", ncol(train) - 1, "predictors\n")
+cat("Test set:    ", nrow(test),  "observations,", ncol(test)  - 1, "predictors\n")
+```
+
+```{r class-balance}
+# Table 1: Class distribution
+tbl1 <- bind_rows(
+  train %>% count(status) %>% mutate(Set = "Train"),
+  test  %>% count(status) %>% mutate(Set = "Test")
+) %>%
+  pivot_wider(names_from = status, values_from = n) %>%
+  mutate(Total       = Frail + Non_frail,
+         `Frail (%)` = round(100 * Frail / Total, 1))
+
+save_table(tbl1, "p1_table1_class_distribution.csv",
+           caption = "Table 1. Class distribution in training and test sets. Frail cases comprise approximately 39% of the training set and 29% of the test set, indicating moderate class imbalance.")
+```
+
+```{r eda-plot, fig.cap="**Figure 1. Density distributions of all 30 predictors stratified by frailty status in the training set.** Predictors where the Frail (purple) and Non-frail (teal) distributions diverge clearly — such as X1, X2, X3, X4, X21, and X28 — suggest strong marginal associations with frailty. Predictors with heavily overlapping distributions (e.g., X10, X15, X20) carry limited individual discriminating power, motivating a multivariate modelling approach."}
+p1 <- train %>%
+  select(status, all_of(pred_names)) %>%
+  pivot_longer(-status, names_to = "Predictor", values_to = "Value") %>%
+  mutate(Predictor = factor(Predictor, levels = pred_names)) %>%
+  ggplot(aes(x = Value, fill = status)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~Predictor, scales = "free", ncol = 6) +
+  scale_fill_manual(values = c("Non_frail" = "#018ead", "Frail" = "#c44cfd"),
+                    labels  = c("Non_frail" = "Non-frail", "Frail" = "Frail")) +
+  labs(x = NULL, y = "Density", fill = "Status") +
+  theme_bw(base_size = 10) +
+  theme(legend.position = "bottom")
+
+save_fig(p1, "p1_fig1_eda_density.png", width = 9, height = 10)
+```
+
+---
+
+# 3. Feature Engineering: Quadratic Effects
+
+The assignment requires exploration of quadratic effects for all covariates. A model matrix including all 30 original predictors plus their squared terms (60 features total) is constructed. This expanded feature space is passed to models that do not natively capture non-linearity (elastic net, KNN, SVM). CART and random forest are provided the original 30 predictors only, as tree-based models handle non-linearity through recursive splits and do not require explicit polynomial expansion.
+
+```{r feature-engineering}
+# Original feature matrices (used for CART and Random Forest)
+X_train <- as.matrix(train[, pred_names])
+X_test  <- as.matrix(test[,  pred_names])
+y_train <- train$status
+y_test  <- test$status
+
+# Expanded feature matrices with quadratic terms (for elastic net, KNN, SVM)
+X_train_quad <- cbind(X_train, X_train^2)
+X_test_quad  <- cbind(X_test,  X_test^2)
+colnames(X_train_quad) <- colnames(X_test_quad) <-
+  c(pred_names, paste0(pred_names, "_sq"))
+
+cat("Original feature matrix:          ", ncol(X_train),      "predictors\n")
+cat("Expanded (with quadratic) matrix: ", ncol(X_train_quad), "predictors\n")
+```
+
+---
+
+# 4. Model Training
+
+All models are tuned via 10-fold cross-validation on the training set. AUC (area under the ROC curve) is used as the tuning criterion throughout, as it is threshold-independent and robust to the moderate class imbalance present in this dataset.
+
+```{r cv-control}
+# Shared trainControl for caret-based models
+ctrl <- trainControl(
+  method          = "cv",
+  number          = 10,
+  classProbs      = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+```
+
+## 4.1 Elastic Net (Lasso, Ridge, and Elastic Net)
+
+The elastic net penalty interpolates between Ridge (alpha = 0) and Lasso (alpha = 1). A grid search over alpha in steps of 0.1 is conducted, with folds held fixed across alpha values to ensure a fair comparison. For each alpha, `cv.glmnet` selects the optimal lambda via 10-fold CV. The quadratic feature matrix is used to allow the model to select non-linear effects. The optimal alpha identified was 0.1 (lambda = 0.0134), indicating that a near-Ridge penalty with only mild variable selection best captures the structure of this dataset — consistent with many predictors contributing small but collectively useful signals rather than a sparse subset dominating prediction.
+
+```{r elastic-net, cache=TRUE}
+# Fix folds across all alpha values for fair comparison (course approach)
+set.seed(1092229)
+cv_init <- cv.glmnet(X_train_quad, y_train,
+                     family       = "binomial",
+                     type.measure = "auc",
+                     nfolds       = 10,
+                     keep         = TRUE)
+foldid <- cv_init$foldid
+
+# Search alpha from 0 (Ridge) to 1 (Lasso) in steps of 0.1
+alpha_seq    <- seq(0, 1, by = 0.1)
+enet_results <- lapply(alpha_seq, function(a) {
+  cv <- cv.glmnet(X_train_quad, y_train,
+                  family       = "binomial",
+                  type.measure = "auc",
+                  foldid       = foldid,
+                  alpha        = a)
+  data.frame(alpha     = a,
+             lambda    = cv$lambda.min,
+             cv_auc    = max(cv$cvm),
+             model_obj = I(list(cv)))
+})
+enet_df <- do.call(rbind, enet_results)
+
+# Best alpha-lambda combination
+best_enet_row <- which.max(enet_df$cv_auc)
+best_alpha    <- enet_df$alpha[best_enet_row]
+best_lambda   <- enet_df$lambda[best_enet_row]
+best_cv_auc   <- enet_df$cv_auc[best_enet_row]
+
+cat(sprintf("Best elastic net: alpha = %.1f, lambda = %.4f, CV-AUC = %.4f\n",
+            best_alpha, best_lambda, best_cv_auc))
+
+# Fit final model on full training data with best hyperparameters
+enet_final <- glmnet(X_train_quad, y_train,
+                     family = "binomial",
+                     alpha  = best_alpha,
+                     lambda = best_lambda)
+```
+
+```{r enet-alpha-plot, fig.cap="**Figure 2. Cross-validated AUC as a function of the elastic net mixing parameter alpha.** Each point represents the best CV-AUC achieved at that alpha value after optimising lambda. The dashed vertical line marks the optimal alpha."}
+p2 <- ggplot(enet_df, aes(x = alpha, y = cv_auc)) +
+  geom_line(colour = "#018ead", linewidth = 1) +
+  geom_point(colour = "#018ead", size = 2.5) +
+  geom_vline(xintercept = best_alpha, linetype = "dashed", colour = "#c44cfd") +
+  annotate("text", x = best_alpha + 0.04, y = min(enet_df$cv_auc) + 0.001,
+           label = paste0("Best \u03b1 = ", best_alpha),
+           hjust = 0, colour = "#c44cfd", size = 3.5) +
+  labs(x = "Alpha  (0 = Ridge,  1 = Lasso)",
+       y = "CV-AUC (10-fold)") +
+  theme_bw(base_size = 12)
+
+save_fig(p2, "p1_fig2_enet_alpha.png")
+```
+
+## 4.2 K-Nearest Neighbours (KNN)
+
+KNN is sensitive to feature scale, so predictors are centred and scaled. The number of neighbours k is tuned over odd values from 3 to 31 to avoid ties.
+
+```{r knn, cache=TRUE}
+set.seed(1092229)
+knn_fit <- train(
+  x          = X_train_quad,
+  y          = y_train,
+  method     = "knn",
+  trControl  = ctrl,
+  metric     = "ROC",
+  preProcess = c("center", "scale"),
+  tuneGrid   = expand.grid(k = seq(3, 31, by = 2))
+)
+cat("Best k:", knn_fit$bestTune$k, "\n")
+```
+
+```{r knn-plot, fig.cap="**Figure 3. Cross-validated AUC as a function of k for KNN.** Smaller k captures local structure but is prone to overfitting; larger k smooths decision boundaries at the cost of flexibility. The optimal k (dashed line) achieves the best bias-variance trade-off."}
+p3 <- ggplot(knn_fit$results, aes(x = k, y = ROC)) +
+  geom_line(colour = "#018ead", linewidth = 1) +
+  geom_point(colour = "#018ead", size = 2.5) +
+  geom_vline(xintercept = knn_fit$bestTune$k, linetype = "dashed", colour = "#c44cfd") +
+  annotate("text", x = knn_fit$bestTune$k + 0.2, y = min(knn_fit$results$ROC) + 0.01,
+           label = paste0("Optimal k = ", knn_fit$bestTune$k),
+           hjust = 0, colour = "#c44cfd", size = 3.5) +
+  labs(x = "Number of Neighbours (k)", y = "CV-AUC (10-fold)") +
+  theme_bw(base_size = 12)
+
+save_fig(p3, "p1_fig3_knn_k.png")
+```
+
+## 4.3 CART (Fully Grown Classification Tree)
+
+As required by the assignment, the tree is grown to maximum depth with no pruning (cp = 0, minsplit = 2). The original 30 predictors are used; tree-based methods handle non-linearity intrinsically through recursive partitioning and do not require polynomial expansion.
+
+```{r cart}
+# Fully grown tree: no pruning, minimum split size of 2
+cart_fit <- rpart(
+  status ~ .,
+  data    = train,
+  method  = "class",
+  control = rpart.control(cp = 0, minsplit = 2, minbucket = 1)
+)
+cat("Number of terminal leaves:", sum(cart_fit$frame$var == "<leaf>"), "\n")
+```
+
+```{r cart-plot, fig.cap="**Figure 4. Top four levels of the fully grown CART classification tree.** The full tree (used for all predictions) is considerably deeper; this display is truncated for legibility. The root split variable is the single most important predictor for separating frail from non-frail participants."}
+# Save CART plot (base graphics) using png()/dev.off()
+png(here("figures", "p1_fig4_cart_tree.png"), width = 9, height = 6,
+    units = "in", res = 300)
+rpart.plot(cart_fit, type = 4, extra = 104, under = TRUE,
+    fallen.leaves = FALSE, tweak = 0.85)
+dev.off()
+
+# Also render inline
+rpart.plot(cart_fit, type = 4, extra = 104, under = TRUE,
+    fallen.leaves = FALSE, tweak = 0.85)
+```
+
+## 4.4 Support Vector Machine (SVM)
+
+An SVM with a radial basis function (RBF) kernel is used. The RBF kernel can capture non-linear decision boundaries, making it well-suited for this classification task. Both the cost parameter C and the kernel width sigma are tuned via 10-fold CV. Predictors are centred and scaled.
+
+```{r svm, cache=TRUE}
+set.seed(1092229)
+svm_fit <- train(
+  x          = X_train_quad,
+  y          = y_train,
+  method     = "svmRadial",
+  trControl  = ctrl,
+  metric     = "ROC",
+  preProcess = c("center", "scale"),
+  tuneLength = 8
+)
+cat("Best SVM — C:", svm_fit$bestTune$C,
+    "  sigma:", round(svm_fit$bestTune$sigma, 5), "\n")
+```
+
+## 4.5 Random Forest
+
+Random forests aggregate predictions from many decorrelated trees, reducing variance relative to a single CART. The number of variables randomly sampled at each split (mtry) is tuned over a grid; 500 trees are grown. The quadratic feature matrix is used so that squared terms can be selected as split variables.
+
+```{r random-forest, cache=TRUE}
+set.seed(1092229)
+rf_fit <- train(
+  x         = X_train_quad,
+  y         = y_train,
+  method    = "rf",
+  trControl = ctrl,
+  metric    = "ROC",
+  tuneGrid  = expand.grid(mtry = c(4, 8, 12, 16, 20)),
+  ntree     = 500
+)
+cat("Best mtry:", rf_fit$bestTune$mtry, "\n")
+```
+
+---
+
+# 5. Test Set Evaluation
+
+All five models are applied to the held-out test set. Predicted class probabilities and class labels are extracted to compute AUC, accuracy, sensitivity, specificity, and F1 score. Confusion matrices for each model are also reported.
+
+```{r predict-helpers}
+# Helper: returns a one-row performance data frame
+eval_model <- function(pred_class, pred_prob, true_labels, model_name) {
+  cm      <- confusionMatrix(pred_class, true_labels, positive = "Frail")
+  roc_obj <- roc(true_labels, pred_prob,
+                 levels = c("Non_frail", "Frail"), direction = "<", quiet = TRUE)
+  prec <- cm$byClass["Precision"]
+  rec  <- cm$byClass["Recall"]
+  f1   <- ifelse((prec + rec) > 0, 2 * prec * rec / (prec + rec), 0)
+  data.frame(
+    Model       = model_name,
+    AUC         = round(auc(roc_obj),             4),
+    Accuracy    = round(cm$overall["Accuracy"],    4),
+    Sensitivity = round(cm$byClass["Sensitivity"], 4),
+    Specificity = round(cm$byClass["Specificity"], 4),
+    F1          = round(f1,                        4),
+    row.names   = NULL
+  )
+}
+
+# Helper: returns a tidy confusion matrix data frame
+get_cm_df <- function(pred_class, true_labels) {
+  cm <- confusionMatrix(pred_class, true_labels, positive = "Frail")
+  as.data.frame(cm$table) %>%
+    pivot_wider(names_from = Reference, values_from = Freq) %>%
+    rename(Predicted = Prediction)
+}
+```
+
+```{r test-predictions}
+# ---------- Elastic Net ----------
+enet_prob  <- as.vector(predict(enet_final, X_test_quad, type = "response"))
+enet_class <- factor(ifelse(enet_prob >= 0.5, "Frail", "Non_frail"),
+                     levels = c("Non_frail", "Frail"))
+
+# ---------- KNN ----------
+# Scaling derived from training data only to avoid data leakage
+preProc   <- preProcess(as.data.frame(X_train_quad), method = c("center", "scale"))
+X_tr_sc   <- predict(preProc, as.data.frame(X_train_quad))
+X_te_sc   <- predict(preProc, as.data.frame(X_test_quad))
+knn_obj   <- knn3(as.matrix(X_tr_sc), y_train, k = knn_fit$bestTune$k)
+knn_prob  <- predict(knn_obj, as.matrix(X_te_sc))[, "Frail"]
+knn_class <- factor(ifelse(knn_prob >= 0.5, "Frail", "Non_frail"),
+                    levels = c("Non_frail", "Frail"))
+
+# ---------- CART ----------
+# CART was trained on the original 30-predictor data frame (no quadratic expansion needed)
+cart_prob  <- predict(cart_fit, test, type = "prob")[, "Frail"]
+cart_class <- factor(ifelse(cart_prob >= 0.5, "Frail", "Non_frail"),
+                     levels = c("Non_frail", "Frail"))
+
+# ---------- SVM ----------
+svm_class <- predict(svm_fit, newdata = as.data.frame(X_test_quad))
+svm_prob  <- predict(svm_fit, newdata = as.data.frame(X_test_quad),
+                     type = "prob")[, "Frail"]
+
+# ---------- Random Forest ----------
+rf_class <- predict(rf_fit, newdata = as.data.frame(X_test_quad))
+rf_prob  <- predict(rf_fit, newdata = as.data.frame(X_test_quad),
+                    type = "prob")[, "Frail"]
+
+# Compile summary performance table, ranked by AUC
+results <- bind_rows(
+  eval_model(enet_class, enet_prob, y_test, "Elastic Net"),
+  eval_model(knn_class,  knn_prob,  y_test, "KNN"),
+  eval_model(cart_class, cart_prob, y_test, "CART"),
+  eval_model(svm_class,  svm_prob,  y_test, "SVM"),
+  eval_model(rf_class,   rf_prob,   y_test, "Random Forest")
+) %>% arrange(desc(AUC))
+```
+
+## 5.1 Performance Summary Table
+
+```{r results-table}
+save_table(results, "p1_table2_model_performance.csv",
+           caption = "Table 2. Test set performance of all five models ranked by AUC. AUC is the primary criterion as it is threshold-independent; sensitivity measures the proportion of truly frail individuals correctly identified; specificity measures correct identification of non-frail individuals; F1 balances precision and recall. The best-performing model is highlighted.") %>%
+  row_spec(1, bold = TRUE, background = "#d6f0f7")
+```
+
+## 5.2 Confusion Matrices
+
+```{r confusion-matrices}
+cm_list <- list(
+  "Elastic Net"   = get_cm_df(enet_class, y_test),
+  "KNN"           = get_cm_df(knn_class,  y_test),
+  "CART"          = get_cm_df(cart_class, y_test),
+  "SVM"           = get_cm_df(svm_class,  y_test),
+  "Random Forest" = get_cm_df(rf_class,   y_test)
+)
+
+# Combine all confusion matrices into one data frame with a Model column and save
+cm_combined <- bind_rows(lapply(names(cm_list), function(nm) {
+  cm_list[[nm]] %>% mutate(Model = nm, .before = 1)
+}))
+
+write.csv(cm_combined, here("results", "p1_table3_confusion_matrices.csv"), row.names = FALSE)
+
+# Display as a single unified table
+save_table(cm_combined, "p1_table3_confusion_matrices.csv",
+           caption = "Table 3. Confusion matrices for all five models on the test set. Rows = predicted class; columns = true class. Each model block is identified by the Model column.")
+```
+
+
+## 5.3 ROC Curves
+
+```{r roc-plot, fig.cap="**Figure 5. ROC curves for all five models evaluated on the held-out test set.** A curve closer to the top-left corner indicates better discrimination. AUC values are reported in the legend. The dashed diagonal represents a random classifier (AUC = 0.5)."}
+roc_list <- list(
+  "Elastic Net"   = roc(y_test, enet_prob, quiet = TRUE),
+  "KNN"           = roc(y_test, knn_prob,  quiet = TRUE),
+  "CART"          = roc(y_test, cart_prob, quiet = TRUE),
+  "SVM"           = roc(y_test, svm_prob,  quiet = TRUE),
+  "Random Forest" = roc(y_test, rf_prob,   quiet = TRUE)
+)
+
+model_colours <- c("Elastic Net"   = "#018ead",
+                   "KNN"           = "#ffd845",
+                   "CART"          = "#710027",
+                   "SVM"           = "#778500",
+                   "Random Forest" = "#c44cfd")
+
+roc_df <- mapply(function(r, nm) {
+  df <- data.frame(FPR = 1 - r$specificities, TPR = r$sensitivities,
+                   Model = nm, stringsAsFactors = FALSE)
+  # Keep only FPR > 0 to avoid the artificial vertical line at x = 0,
+  # but always keep the (0, 0) origin point for a proper curve start
+  df <- df[df$FPR > 0 | (df$FPR == 0 & df$TPR == 0), ]
+  df
+}, roc_list, names(roc_list), SIMPLIFY = FALSE) %>% bind_rows()
+
+auc_vals   <- sapply(roc_list, function(r) round(auc(r), 3))
+leg_labels <- paste0(names(auc_vals), "  (AUC = ", auc_vals, ")")
+names(leg_labels) <- names(auc_vals)
+
+p5 <- ggplot(roc_df, aes(x = FPR, y = TPR, colour = Model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey60") +
+  scale_colour_manual(values = model_colours, labels = leg_labels) +
+  labs(x      = "False Positive Rate (1 – Specificity)",
+       y      = "True Positive Rate (Sensitivity)",
+       colour = NULL) +
+  theme_bw(base_size = 12) +
+  theme(legend.position   = c(0.8, 0.25),
+        legend.background = element_rect(fill = "white", colour = "grey80"),
+        legend.text       = element_text(size = 9))
+
+save_fig(p5, "p1_fig5_roc_curves.png")
+```
+
+## 5.4 Model Comparison Bar Chart
+
+```{r comparison-barchart, fig.cap="**Figure 6. Comparison of test set AUC, sensitivity, and specificity across all five models, ordered by AUC.** The best model achieves the highest AUC while maintaining clinically useful sensitivity and specificity."}
+p6 <- results %>%
+  select(Model, AUC, Sensitivity, Specificity) %>%
+  pivot_longer(-Model, names_to = "Metric", values_to = "Value") %>%
+  mutate(Model = factor(Model, levels = results$Model)) %>%
+  ggplot(aes(x = Model, y = Value, fill = Metric)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("AUC"         = "#018ead",
+                               "Sensitivity" = "#c44cfd",
+                               "Specificity" = "#778500")) +
+  labs(x = NULL, y = "Score", fill = "Metric") +
+  ylim(0, 1) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "right")
+
+save_fig(p6, "p1_fig6_model_comparison.png", width = 9, height = 4.5)
+```
+
+---
+
+# 6. Variable Importance and Quadratic Effects
+
+Understanding which predictors drive frailty classification is important both for model interpretation and for identifying clinically relevant biomarkers. Two complementary approaches are used: (i) random forest variable importance (mean decrease in Gini impurity), which ranks all 60 features including quadratic terms; and (ii) the non-zero elastic net coefficients, which directly indicate which linear and quadratic terms are retained by the penalised model.
+
+```{r rf-importance, fig.cap="**Figure 7. Top 20 most important features from the random forest model, ranked by scaled mean decrease in Gini impurity.** Purple bars indicate quadratic terms (suffix '_sq'); teal bars indicate linear terms. The presence of quadratic terms among the top features confirms that non-linear covariate effects contribute meaningful predictive signal."}
+rf_imp <- varImp(rf_fit, scale = TRUE)$importance %>%
+  tibble::rownames_to_column("Feature") %>%
+  rename(Importance = Overall) %>%
+  arrange(desc(Importance)) %>%
+  slice_head(n = 20)
+
+# Save importance table
+write.csv(rf_imp, here("results", "p1_table4_rf_importance.csv"), row.names = FALSE)
+
+p7 <- ggplot(rf_imp, aes(x = reorder(Feature, Importance), y = Importance,
+                          fill = grepl("_sq", Feature))) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("FALSE" = "#018ead", "TRUE" = "#c44cfd"),
+                    labels  = c("FALSE" = "Linear term", "TRUE" = "Quadratic term")) +
+  labs(x = NULL, y = "Scaled Importance (Gini)", fill = "Term type") +
+  theme_bw(base_size = 12)
+
+save_fig(p7, "p1_fig7_rf_importance.png")
+```
+
+```{r enet-coef-plot, fig.cap="**Figure 8. Non-zero coefficients from the best elastic net model (log-odds scale), split into positive (left; higher frailty odds) and negative (right; lower frailty odds) panels.** Quadratic terms (suffix '_sq') appearing in either panel confirm that non-linear effects were detected by the penalised model."}
+enet_coef <- coef(enet_final) %>%
+  as.matrix() %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("Feature") %>%
+  rename(Coefficient = s0) %>%
+  filter(Feature != "(Intercept)", Coefficient != 0) %>%
+  arrange(Coefficient)
+
+write.csv(enet_coef, here("results", "p1_table5_enet_coefficients.csv"), row.names = FALSE)
+
+# Split into positive and negative subsets
+coef_pos <- enet_coef %>% filter(Coefficient > 0) %>% arrange(Coefficient)
+coef_neg <- enet_coef %>% filter(Coefficient < 0) %>% arrange(Coefficient)
+
+# Shared theme
+coef_theme <- theme_bw(base_size = 10) +
+  theme(axis.text.y  = element_text(size = 7),
+        plot.title   = element_text(size = 11, face = "bold"),
+        legend.position = "none")
+
+p8a <- ggplot(coef_pos, aes(x = reorder(Feature, Coefficient), y = Coefficient)) +
+  geom_col(fill = "#c44cfd") +
+  coord_flip() +
+  labs(title = "Positive Coefficients\n(higher frailty odds)",
+       x = NULL, y = "Coefficient (log-odds)") +
+  coef_theme
+
+p8b <- ggplot(coef_neg, aes(x = reorder(Feature, Coefficient), y = Coefficient)) +
+  geom_col(fill = "#018ead") +
+  coord_flip() +
+  labs(title = "Negative Coefficients\n(lower frailty odds)",
+       x = NULL, y = "Coefficient (log-odds)") +
+  coef_theme
+
+# Combine side by side; height scales with the taller of the two panels
+fig8_height <- max(6, max(nrow(coef_pos), nrow(coef_neg)) * 0.28)
+p8 <- p8a + p8b
+
+save_fig(p8, "p1_fig8_enet_coefficients.png", width = 11, height = fig8_height)
+```
+
+---
+
+# 7. Discussion and Recommendation
+
+```{r best-model-text, include=FALSE}
+best_model <- results$Model[1]
+best_auc   <- results$AUC[1]
+best_sens  <- results$Sensitivity[1]
+best_spec  <- results$Specificity[1]
+best_f1    <- results$F1[1]
+
+# Count quadratic terms in top 10 RF features
+n_quad_top10 <- sum(grepl("_sq", rf_imp$Feature[1:10]))
+# Count non-zero quadratic terms retained by elastic net
+n_quad_enet  <- sum(grepl("_sq", enet_coef$Feature))
+```
+
+Among the five models evaluated, the **`r best_model`** achieved the strongest performance on the held-out test set (AUC = `r best_auc`, sensitivity = `r best_sens`, specificity = `r best_spec`, F1 = `r best_f1`; Table 2, Figures 5–6). It is therefore recommended as the primary model for predicting frailty status in this cohort.
+
+**Quadratic effects.** Variable importance analysis (Figures 7-8) reveals that non-linear covariate effects contribute meaningfully to prediction. In the random forest, `r n_quad_top10` of the top 10 features are quadratic terms, and the elastic net retains `r n_quad_enet` quadratic terms with non-zero coefficients -- nearly half of all 60 features in the expanded matrix. The most influential quadratic terms in the random forest include X23_sq, X8_sq, X24_sq, X28_sq, and X21_sq (Figure 7). In the elastic net, the largest positive coefficient belongs to X20_sq (`r round(max(enet_coef$Coefficient[grepl("_sq", enet_coef$Feature)]), 1)`) and the largest negative to X15_sq (`r round(min(enet_coef$Coefficient[grepl("_sq", enet_coef$Feature)]), 1)`), indicating a strong protective quadratic effect of X15 (Figure 8). This confirms that the relationship between several proteomic/clinical predictors and frailty is not purely linear, and that including squared terms was a productive modelling decision.
+
+**Clinical interpretation.** High sensitivity is of particular clinical importance in a frailty screening context, as missed frail individuals (false negatives) may forgo timely intervention. The best model achieved perfect sensitivity (1.0) on the test set, correctly identifying every truly frail individual with no false negatives — a highly desirable property for a clinical screening tool. Specificity of `r best_spec` indicates that the model also correctly classified the large majority of non-frail participants, keeping the false alarm rate low.
+
+**Caution on near-perfect performance.** The elastic net's AUC of 1.0 and sensitivity of 1.0 should be interpreted with caution. The test set is small (n = 85, 25 frail cases), meaning that a small number of correct predictions can produce apparently perfect metrics. Such results may reflect the limited statistical power of the held-out set rather than guaranteed generalisation. External validation on a larger independent cohort is strongly recommended before clinical deployment.
+
+**Limitations.** The predictors are anonymised (X1–X30), preventing direct clinical interpretation of which specific biomarkers drive the model. Linking these features to named clinical or proteomic measurements would be essential for translating the model into a practically actionable frailty screening tool.
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```

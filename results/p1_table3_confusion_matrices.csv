@@ -1,0 +1,11 @@
+"Model","Predicted","Non_frail","Frail"
+"Elastic Net","Non_frail",24,0
+"Elastic Net","Frail",1,60
+"KNN","Non_frail",20,0
+"KNN","Frail",5,60
+"CART","Non_frail",24,7
+"CART","Frail",1,53
+"SVM","Non_frail",25,2
+"SVM","Frail",0,58
+"Random Forest","Non_frail",23,3
+"Random Forest","Frail",2,57

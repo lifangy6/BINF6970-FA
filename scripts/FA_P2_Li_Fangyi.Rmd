@@ -1,0 +1,547 @@
+---
+title: "BINF6970 Final Assignment – Problem 2: Survival Analysis of COVID-19 Outcomes"
+author: "Fangyi Li"
+date: "2026-04-17"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    df_print: kable
+    fig_caption: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+
+# Create output directories if they don't exist
+dir.create(here::here("figures"), showWarnings = FALSE)
+dir.create(here::here("results"), showWarnings = FALSE)
+```
+
+---
+
+# 1. Introduction
+
+This analysis investigates clinical and immunological predictors of time to death in 92 COVID-19-positive patients. The dataset contains repeated plasma cytokine measurements collected at multiple time points post first positive test, alongside clinical metadata (age, sex, comorbidities, hospitalization outcomes). Survival analysis is used to characterize the time-to-death distribution and identify variables significantly associated with mortality.
+
+---
+
+# 2. Packages and Data Loading
+
+```{r packages}
+library(here)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(survival)
+library(survminer)
+library(ggplot2)
+library(knitr)
+library(gridExtra)
+```
+
+```{r load-data}
+raw <- read_excel(here("data", "MetaData-Covid-19.xlsx"), sheet = "Survival")
+raw <- raw %>% filter(!is.na(`Patient ID`))
+
+# Rename Greek-letter columns to portable ASCII names BEFORE make.names()
+# so the code runs identically on all platforms/locales
+# Sys.setlocale("LC_CTYPE", "English_United States.utf-8") or restart R session
+raw <- raw %>% rename(
+  IL1b  = `IL-1β`,
+  IFNa2 = `IFN-α2`,
+  IFNg  = `IFN-γ`,
+  TNFa  = `TNF-α`,
+  MIP1a = `MIP-1α`,
+  MIP3a = `MIP-3α`,
+  GROa  = `GROα`,
+  MIP1b = `MIP-1β`,
+  TGFb1 = `TGF-β1`
+)
+
+colnames(raw) <- make.names(colnames(raw), unique = TRUE)
+
+cat("Raw dataset dimensions:", nrow(raw), "rows x", ncol(raw), "columns\n")
+cat("Unique patients:       ", n_distinct(raw$Patient.ID), "\n")
+```
+
+---
+
+# 3. Survival Time and Censoring Definition
+
+The raw data is longitudinal: each patient has between one and four plasma samples collected at different days post first positive test (`Date.Post.Positive`). The `Survival` sheet of the dataset is used, as it contains the pre-computed `Survived`/`Died` indicator columns alongside the cytokine measurements. One empty row (row 137) is removed on import, yielding 92 patients. For survival analysis, a single observation per patient is required.
+
+**Survival time** is defined as the number of days from first positive test (start time) to death or last follow-up (event/censoring time). Because no separate death date is recorded, the last recorded `Date.Post.Positive` value per patient serves as the observed follow-up endpoint.
+
+**Event indicator:**
+
+- `event = 1`: patient died during the observation period (`Death == "Yes"`)
+- `event = 0`: patient was alive at last follow-up — right-censored
+  (we know survival exceeds the last recorded day, but the exact survival time
+  is unknown beyond that point)
+
+This is standard right-censoring: patients who recovered or were lost to follow-up contribute partial information up to their last observation.
+
+```{r collapse-patients}
+# Collapse to one row per patient using the last recorded time point
+patient_df <- raw %>%
+  group_by(Patient.ID) %>%
+  summarise(
+    # Survival time: max days post positive (last follow-up observation)
+    surv_time    = max(Date.Post.Positive, na.rm = TRUE),
+    # Event indicator: 1 = died, 0 = censored
+    event        = as.integer(any(Death == "Yes", na.rm = TRUE)),
+    # Clinical covariates (constant within patient – take first value)
+    Age          = first(Age),
+    Sex          = first(Sex),
+    Diabetes     = first(Diabetes),
+    Hypertension = first(Hypertension),
+    COPD         = first(COPD),
+    ICU          = first(ICU.Admission),
+    Intubation   = first(Intubation),
+    # Cytokines: mean across visits captures the patient's overall
+    # inflammatory burden rather than a single potentially noisy time-point
+    IL6    = mean(IL.6,   na.rm = TRUE),
+    TNFa   = mean(TNFa,   na.rm = TRUE),
+    IL17A  = mean(IL.17A, na.rm = TRUE),
+    IL18   = mean(IL.18,  na.rm = TRUE),
+    MCP1   = mean(MCP.1,  na.rm = TRUE),
+    IL10   = mean(IL.10,  na.rm = TRUE),
+    IP10   = mean(IP.10,  na.rm = TRUE),
+    MIP3a  = mean(MIP3a,  na.rm = TRUE),
+    PTX3   = mean(PTX3,   na.rm = TRUE),
+    .groups = "drop"
+  )
+
+cat("Patients in analysis:", nrow(patient_df), "\n")
+cat("Events (deaths):     ", sum(patient_df$event), "\n")
+cat("Censored:            ", sum(patient_df$event == 0), "\n")
+```
+
+```{r derived-vars}
+# Derived categorical and transformed variables
+patient_df <- patient_df %>%
+  mutate(
+    # Age group: <60 vs ≥60 (clinically relevant threshold for COVID severity)
+    Age_group = factor(ifelse(Age >= 60, "\u226560", "<60"),
+                       levels = c("<60", "\u226560")),
+
+    # IL-6 group: high vs low split at cohort median
+    IL6_group = factor(
+      ifelse(IL6 > median(IL6, na.rm = TRUE), "High IL-6", "Low IL-6"),
+      levels = c("Low IL-6", "High IL-6")
+    ),
+
+    # Log(x + 1) transform cytokines: right-skewed with zero values;
+    # adding 1 before log avoids -Inf for zero measurements
+    log_IL6   = log(IL6   + 1),
+    log_TNFa  = log(TNFa  + 1),
+    log_IL17A = log(IL17A + 1),
+    log_IL18  = log(IL18  + 1),
+    log_MCP1  = log(MCP1  + 1),
+    log_IL10  = log(IL10  + 1),
+    log_IP10  = log(IP10  + 1),
+    log_MIP3a = log(MIP3a + 1),
+    log_PTX3  = log(PTX3  + 1),
+
+    # Factor encodings for binary clinical variables
+    ICU_f          = factor(ICU,         levels = c("No", "Yes")),
+    Intubation_f   = factor(Intubation,  levels = c("No", "Yes")),
+    Sex_f          = factor(Sex,         levels = c("Female", "Male")),
+    Diabetes_f     = factor(Diabetes,    levels = c("No", "Yes")),
+    Hypertension_f = factor(Hypertension,levels = c("No", "Yes")),
+    COPD_f         = factor(COPD,        levels = c("No", "Yes"))
+  )
+
+# Surv object
+surv_obj <- Surv(time = patient_df$surv_time, event = patient_df$event)
+```
+
+**Table 1** provides a descriptive summary of the analysis cohort. The cohort is older (mean age 66.5 years, 66% aged ≥60), with equal sex distribution (50% male) and high prevalence of hypertension (51%) and diabetes (38%), consistent with a predominantly hospitalized population. ICU admission (36%) and intubation (21%) rates confirm the severity of illness. The median IL-6 of 33.9 pg/mL is elevated relative to a healthy baseline (typically <7 pg/mL), indicating systemic inflammation across the cohort.
+
+```{r table1-descriptive}
+desc <- patient_df %>%
+  summarise(
+    `N patients`             = n(),
+    `Deaths (events)`        = sum(event),
+    `Censored`               = sum(event == 0),
+    `Median follow-up (days)`= median(surv_time),
+    `Mean age (years)`       = round(mean(Age, na.rm = TRUE), 1),
+    `Male (%)`               = round(mean(Sex == "Male") * 100, 1),
+    `Age ≥60 (%)`            = round(mean(Age >= 60) * 100, 1),
+    `ICU admission (%)`      = round(mean(ICU == "Yes") * 100, 1),
+    `Intubation (%)`         = round(mean(Intubation == "Yes") * 100, 1),
+    `Diabetes (%)`           = round(mean(Diabetes == "Yes") * 100, 1),
+    `Hypertension (%)`       = round(mean(Hypertension == "Yes") * 100, 1),
+    `Median IL-6 (pg/mL)`    = round(median(IL6, na.rm = TRUE), 1)
+  )
+
+t(desc) %>%
+  kable(col.names = "Value",
+        caption   = "Table 1. Cohort descriptive summary (N = 92 patients).")
+
+write.csv(t(desc), here("results", "p2_table1_cohort_summary.csv"))
+```
+
+---
+
+# 4. Kaplan–Meier Survival Analysis
+
+A Kaplan–Meier (KM) estimator was applied to the full cohort to characterize the overall survival function. The KM estimator is non-parametric and accounts for censored observations by updating the at-risk set at each event time.
+
+```{r km-overall, fig.width=8, fig.height=6, fig.cap="**Figure 1. Kaplan–Meier survival curve for the full COVID-19 cohort (N = 92).** The shaded region represents the 95% pointwise confidence interval. The dashed horizontal line indicates the 50% survival threshold; if the curve does not cross this line, the median survival time is not reached within the observation window."}
+km_all <- survfit(surv_obj ~ 1, data = patient_df)
+
+p <- ggsurvplot(
+  km_all,
+  data             = patient_df,
+  conf.int         = TRUE,
+  risk.table       = TRUE,
+  risk.table.height = 0.28,
+  palette          = "#2E86AB",
+  xlab             = "Days Post First Positive Test",
+  ylab             = "Survival Probability",
+  title            = "Overall KM Survival Curve – COVID-19 Cohort",
+  surv.median.line = "hv",
+  ggtheme          = theme_classic(base_size = 12)
+)
+
+png(here("figures", "p2_fig1_km_overall.png"), width = 8, height = 6, units = "in", res = 300)
+print(p)
+dev.off()
+
+print(p) # render inline in knitted HTML
+```
+
+```{r km-overall-summary}
+km_summary <- data.frame(
+  `N patients`      = km_all$n,
+  `Events (deaths)` = sum(km_all$n.event),
+  `Censored`        = km_all$n - sum(km_all$n.event),
+  `Median survival` = "Not reached",
+  `95% CI`          = "—",
+  check.names = FALSE
+)
+
+kable(km_summary,
+      caption = "Table 2. KM summary statistics for the full cohort.")
+
+write.csv(km_summary, here("results", "p2_table2_km_summary.csv"), row.names = FALSE)
+```
+
+**Interpretation:** Figure 1 shows the estimated probability of surviving beyond each observed follow-up day. The curve remains well above 0.50 throughout the entire 22-day window, confirming that the median survival time is not reached — fewer than half of patients died within the observation period. The step-downs represent the 11 observed deaths, with the first drops appearing around day 5–6. The tick marks are censored observations. The at-risk table reveals that the rapid decline in the number at risk (from 92 at day 0 to just 8 by day 20) is driven almost entirely by censoring — most non-deceased patients completed their last follow-up visit and exited the study. The confidence band widens substantially after day 16 as fewer than 22 patients remain at risk, reflecting increasing uncertainty in the survival estimate at later time points.
+
+---
+
+# 5. Group Comparisons and Log-Rank Tests
+
+KM curves were stratified by four clinically relevant variables: ICU admission, age group, sex, and IL-6 level. The log-rank test was used to formally compare survival distributions between groups. This test is non-parametric and particularly powerful when survival curves do not cross — a key caveat for the ICU comparison, as discussed below.
+
+```{r km-stratified-function}
+# Helper: fit KM, run log-rank, return test statistics
+km_logrank <- function(formula_str, data) {
+  f    <- as.formula(formula_str)
+  km   <- survfit(f, data = data)
+  lr   <- survdiff(f, data = data)
+  chi2 <- lr$chisq
+  df   <- length(lr$n) - 1
+  pval <- 1 - pchisq(chi2, df)
+  list(km = km, chi2 = chi2, df = df, pval = pval)
+}
+```
+
+## 5.1 ICU Admission
+
+```{r km-icu, fig.width=8, fig.height=6.5, fig.cap="**Figure 2. KM curves stratified by ICU admission status.** The p-value is from the log-rank test."}
+km_icu_fit <- survfit(Surv(surv_time, event) ~ ICU_f, data = patient_df)
+res_icu    <- km_logrank("Surv(surv_time, event) ~ ICU_f", patient_df)
+
+p2 <- ggsurvplot(
+  km_icu_fit, data = patient_df,
+  conf.int = TRUE, pval = TRUE, pval.method = TRUE,
+  risk.table = TRUE, risk.table.height = 0.30,
+  palette = c("#2E86AB", "#E84855"),
+  xlab    = "Days Post First Positive Test",
+  ylab    = "Survival Probability",
+  title   = "KM Survival Curves by ICU Admission",
+  legend.labs = c("No ICU", "ICU"),
+  surv.median.line = "hv",
+  ggtheme = theme_classic(base_size = 12)
+)
+
+png(here("figures", "p2_fig2_km_icu.png"), width = 8, height = 6.5, units = "in", res = 300)
+print(p2)
+dev.off()
+
+print(p2) # render inline in knitted HTML
+```
+
+**Interpretation (Figure 2):** The log-rank test yields p = 1.00, indicating no detectable difference in survival between ICU and non-ICU patients. This counterintuitive result is explained by two features of the data. First, the two KM curves cross around day 16 — the No ICU group drops below the ICU group — which causes the log-rank statistic to cancel out. Second, the at-risk table reveals severe differential censoring: the No ICU group shrinks from 59 to just 1 patient by day 20, almost entirely due to early discharge, while the ICU group retains 7 patients at risk. The crossing is therefore a censoring artifact rather than a true survival paradox, and the p-value should not be interpreted as evidence of equivalence.
+
+## 5.2 Age Group
+
+```{r km-age, fig.width=8, fig.height=6.5, fig.cap="**Figure 3. KM curves stratified by age group (<60 vs ≥60 years).**"}
+km_age_fit <- survfit(Surv(surv_time, event) ~ Age_group, data = patient_df)
+res_age    <- km_logrank("Surv(surv_time, event) ~ Age_group", patient_df)
+
+p3 <- ggsurvplot(
+  km_age_fit, data = patient_df,
+  conf.int = TRUE, pval = TRUE, pval.method = TRUE,
+  risk.table = TRUE, risk.table.height = 0.30,
+  palette = c("#2E86AB", "#E84855"),
+  xlab    = "Days Post First Positive Test",
+  ylab    = "Survival Probability",
+  title   = "KM Survival Curves by Age Group",
+  legend.labs = c("<60 years", "\u226560 years"),
+  surv.median.line = "hv",
+  ggtheme = theme_classic(base_size = 12)
+)
+
+png(here("figures", "p2_fig3_km_age.png"), width = 8, height = 6.5, units = "in", res = 300)
+print(p3)
+dev.off()
+
+print(p3) # render inline in knitted HTML
+```
+
+**Interpretation (Figure 3):** Patients aged ≥60 show a lower survival trajectory than those aged <60, with the curves separating after day 5. The log-rank test yields p = 0.056, which is borderline significant — just missing the conventional α = 0.05 threshold. This is the strongest signal among the four stratifications and is consistent with the well-established role of age as a primary COVID-19 mortality risk factor. The lack of formal significance is attributable to low statistical power (11 events), not absence of a true effect.
+
+## 5.3 Sex
+
+```{r km-sex, fig.width=8, fig.height=6.5, fig.cap="**Figure 4. KM curves stratified by sex.**"}
+km_sex_fit <- survfit(Surv(surv_time, event) ~ Sex_f, data = patient_df)
+res_sex    <- km_logrank("Surv(surv_time, event) ~ Sex_f", patient_df)
+
+p4 <- ggsurvplot(
+  km_sex_fit, data = patient_df,
+  conf.int = TRUE, pval = TRUE, pval.method = TRUE,
+  risk.table = TRUE, risk.table.height = 0.30,
+  palette = c("#E84855", "#2E86AB"),
+  xlab    = "Days Post First Positive Test",
+  ylab    = "Survival Probability",
+  title   = "KM Survival Curves by Sex",
+  legend.labs = c("Female", "Male"),
+  surv.median.line = "hv",
+  ggtheme = theme_classic(base_size = 12)
+)
+
+png(here("figures", "p2_fig4_km_sex.png"), width = 8, height = 6.5, units = "in", res = 300)
+print(p4)
+dev.off()
+
+print(p4) # render inline in knitted HTML
+```
+
+**Interpretation (Figure 4):** The survival curves for male and female patients overlap substantially throughout the observation window, and the log-rank test is non-significant (p = 0.676). There is no evidence of a sex difference in survival in this cohort, though the small number of events (11) provides insufficient power to detect modest sex-based differences that have been reported in larger COVID-19 studies.
+
+## 5.4 IL-6 Level (High vs. Low)
+
+```{r km-il6, fig.width=8, fig.height=6.5, fig.cap="**Figure 5. KM curves stratified by IL-6 level (split at cohort median).** IL-6 is a key mediator of cytokine storm in severe COVID-19."}
+km_il6_fit <- survfit(Surv(surv_time, event) ~ IL6_group, data = patient_df)
+res_il6    <- km_logrank("Surv(surv_time, event) ~ IL6_group", patient_df)
+
+p5 <- ggsurvplot(
+  km_il6_fit, data = patient_df,
+  conf.int = TRUE, pval = TRUE, pval.method = TRUE,
+  risk.table = TRUE, risk.table.height = 0.30,
+  palette = c("#2E86AB", "#E84855"),
+  xlab    = "Days Post First Positive Test",
+  ylab    = "Survival Probability",
+  title   = "KM Survival Curves by IL-6 Level (High vs. Low)",
+  legend.labs = c("Low IL-6", "High IL-6"),
+  surv.median.line = "hv",
+  ggtheme = theme_classic(base_size = 12)
+)
+
+png(here("figures", "p2_fig5_km_il6.png"), width = 8, height = 6.5, units = "in", res = 300)
+print(p5)
+dev.off()
+
+print(p5) # render inline in knitted HTML
+```
+
+**Interpretation (Figure 5):** Patients with above-median IL-6 show a lower survival trajectory than those with below-median IL-6, in the expected direction — IL-6 is a central mediator of the cytokine storm, and the Ratios reference sheet reports a Death ratio of 3.44 for IL-6. However, the log-rank test does not reach significance (p = 0.105). As with the other comparisons, this is likely a power limitation given only 11 events rather than a true null finding.
+
+## 5.5 Log-Rank Test Summary
+
+```{r logrank-table}
+lr_table <- data.frame(
+  `Stratification variable` = c(
+    "ICU Admission (Yes vs. No)",
+    "Age Group (\u226560 vs. <60 years)",
+    "Sex (Male vs. Female)",
+    "IL-6 Level (High vs. Low)"
+  ),
+  `Chi-squared` = round(c(res_icu$chi2, res_age$chi2,
+                           res_sex$chi2, res_il6$chi2), 3),
+  `df` = c(res_icu$df, res_age$df, res_sex$df, res_il6$df),
+  `p-value` = round(c(res_icu$pval, res_age$pval,
+                      res_sex$pval, res_il6$pval), 4),
+  check.names = FALSE
+)
+
+kable(lr_table,
+      caption = "Table 3. Log-rank test results for each stratification variable.")
+
+write.csv(lr_table, here("results", "p2_table3_logrank.csv"), row.names = FALSE)
+```
+
+**Interpretation:** None of the four stratifications reach statistical significance at α = 0.05 (Table 3). Age group produces the closest result (χ² = 3.655, p = 0.056), consistent with the clinical importance of age in COVID-19 prognosis. The ICU p-value of 0.996 reflects the curve-crossing artifact discussed above and should not be interpreted as evidence of equivalence. The non-significant results for sex (p = 0.676) and IL-6 (p = 0.105) are consistent with the study being underpowered: with only 11 events, the minimum detectable hazard ratio at 80% power is large, and clinically meaningful differences may go undetected.
+
+---
+
+# 6. Cox Proportional Hazards Model
+
+The Cox proportional hazards model extends the log-rank analysis by allowing simultaneous adjustment for multiple predictors. It models the hazard function as $h(t) = h_0(t) \exp(\beta_1 x_1 + \beta_2 x_2 + \cdots)$, where $h_0(t)$ is an unspecified baseline hazard. The model assumes that hazard ratios are constant over time (proportional hazards assumption).
+
+## 6.1 Model Selection
+
+With only 11 observed deaths, the events-per-variable (EPV) rule of thumb requires at least 10 events per predictor, limiting the model to at most **1–2 predictors**. Fitting a 13-predictor model was attempted first but produced completely unreliable estimates (concordance = 1, hazard ratios on the order of $10^{88}$–$10^{224}$) due to perfect separation — a known failure mode when EPV is far below the minimum threshold. That model is not reported.
+
+Instead, a systematic approach was taken: **Age** was fixed as a predictor in all candidate models based on two justifications — it was the only variable approaching significance in the log-rank test (p = 0.056) and is the most consistently established clinical risk factor for COVID-19 mortality in the literature. A second predictor was selected by fitting all nine available log-transformed cytokines paired with Age and comparing models by AIC.
+
+Cytokines are log(x + 1)-transformed to reduce right-skewness and handle zero values. The candidate cytokines — IL-6, TNF-α, IL-17A, IL-18, MCP-1, IL-10, IP-10, MIP-3α, PTX3 — were pre-selected based on their biological relevance to COVID-19 immunopathology and elevated Death ratios in the reference Ratios sheet.
+
+```{r cox-selection}
+# Fix Age as the first predictor; systematically test each cytokine as second
+cytokines <- c("log_IL6", "log_TNFa", "log_IL17A", "log_IL18",
+               "log_MCP1", "log_IL10", "log_IP10", "log_MIP3a", "log_PTX3")
+
+results <- data.frame(
+  Model       = paste("Age +", cytokines),
+  Concordance = NA_real_,
+  AIC         = NA_real_,
+  HR_cytokine = NA_real_,
+  p_cytokine  = NA_real_
+)
+
+for (i in seq_along(cytokines)) {
+  f <- as.formula(paste("surv_obj ~ Age +", cytokines[i]))
+  m <- coxph(f, data = patient_df, ties = "efron")
+  s <- summary(m)
+  results$AIC[i]         <- AIC(m)
+  results$Concordance[i] <- round(s$concordance[1], 3)
+  results$HR_cytokine[i] <- round(s$conf.int[2, "exp(coef)"], 3)
+  results$p_cytokine[i]  <- round(s$coefficients[2, "Pr(>|z|)"], 4)
+}
+
+# Age-only baseline
+m_age <- coxph(surv_obj ~ Age, data = patient_df, ties = "efron")
+baseline <- data.frame(
+  Model = "Age only", 
+  Concordance = round(summary(m_age)$concordance[1], 3),
+  AIC = AIC(m_age), HR_cytokine = NA_real_, p_cytokine = NA_real_
+)
+
+results <- rbind(baseline, results)
+results <- results[order(results$AIC), ]
+rownames(results) <- NULL
+
+kable(results,
+      digits  = c(0, 3, 2, 3, 4),
+      col.names = c("Model", "Concordance", "AIC", "HR (cytokine)", "p (cytokine)"),
+      caption = "Table 4. AIC-based model selection: Age paired with each cytokine candidate. Lower AIC indicates better model fit. Age-only model included as baseline.")
+
+write.csv(results, here("results", "p2_table4_model_selection.csv"), row.names = FALSE)
+```
+
+**Age + log_IL10 has the lowest AIC by 3.6 units** over the next best model (Age + log_MIP3a, ΔAIC = 3.6), a difference conventionally considered meaningful (>2). It also has the highest concordance (0.860) and log_IL10 is the only cytokine individually significant at p < 0.05 (p = 0.009). This model is selected as the final model.
+
+IL-10 is an anti-inflammatory cytokine paradoxically elevated in severe COVID-19, where it reflects immune dysregulation rather than protection — consistent with a Death ratio of 2.57 in the reference Ratios sheet. This analysis is exploratory given the small number of events, and findings should be validated in a larger cohort.
+
+## 6.2 Final Model: Age + log_IL10
+
+```{r cox-final}
+cox_final <- coxph(surv_obj ~ Age + log_IL10,
+                   data = patient_df, ties = "efron")
+summary(cox_final)
+```
+
+```{r cox-forest, fig.width=8, fig.height=4, fig.cap="**Figure 6. Forest plot of hazard ratios from the final Cox PH model (Age + log IL-10).** Points represent estimated HRs; horizontal lines are 95% CIs. HRs > 1 indicate increased hazard (shorter survival). Predictors whose CI excludes 1 are statistically significant at α = 0.05."}
+p6 <- ggforest(
+  cox_final,
+  data       = patient_df,
+  main       = "Final Cox PH Model – Hazard Ratios (95% CI)",
+  cpositions = c(0.02, 0.22, 0.4),
+  fontsize   = 0.9
+)
+print(p6)
+ggsave(here("figures", "p2_fig6_cox_forest.png"), p6, width = 8, height = 4, dpi = 300)
+```
+
+```{r cox-hr-table}
+cox_sum  <- summary(cox_final)
+hr_table <- data.frame(
+  Predictor      = c("Age (per year)", "log(IL-10 + 1)"),
+  HR             = round(cox_sum$conf.int[, "exp(coef)"],   3),
+  `95% CI Lower` = round(cox_sum$conf.int[, "lower .95"],   3),
+  `95% CI Upper` = round(cox_sum$conf.int[, "upper .95"],   3),
+  `p-value`      = round(cox_sum$coefficients[, "Pr(>|z|)"], 4),
+  check.names    = FALSE
+)
+
+kable(hr_table,
+      caption = "Table 5. Final Cox PH model: hazard ratios, 95% CIs, and p-values.")
+
+write.csv(hr_table, here("results", "p2_table5_cox_hr.csv"), row.names = FALSE)
+```
+
+**Interpretation:** Both predictors are statistically significant. Each additional year of age increases the hazard of death by 8.4% (HR = 1.084, 95% CI excludes 1), confirming age as the dominant clinical risk factor. Each unit increase in log-transformed IL-10 nearly triples the hazard (HR ≈ 2.97), reflecting the role of IL-10 elevation as a marker of immune dysregulation in severe COVID-19. The model concordance of 0.860 indicates good discriminative ability given the small event count.
+
+---
+
+# 7. Proportional Hazards Assumption Check
+
+The proportional hazards assumption requires that the hazard ratio between any two covariate patterns remains constant over time. This was assessed using Schoenfeld residuals via `cox.zph()`. A significant test (p < 0.05) for a covariate indicates a time-varying effect, violating the PH assumption.
+
+```{r ph-assumption}
+ph_test <- cox.zph(cox_final)
+print(ph_test)
+```
+
+```{r ph-plot, fig.width=8, fig.height=5, fig.cap="**Figure 7. Schoenfeld residual plots for Age (individual test p = 0.899) and log_IL10 (individual test p = 0.296).** A flat smooth line indicates no trend over time, consistent with the proportional hazards assumption. The global Schoenfeld test was non-significant (p = 0.553), confirming that the PH assumption holds for the final model."}
+p7 <- ggcoxzph(ph_test, font.main = 11)
+print(p7)
+ggsave(here("figures", "p2_fig7_schoenfeld.png"),
+       gridExtra::arrangeGrob(grobs = p7), width = 8, height = 5, dpi = 300)
+```
+
+```{r ph-table}
+ph_df <- data.frame(
+  Covariate = rownames(ph_test$table),
+  `Chi-sq`  = round(ph_test$table[, "chisq"], 3),
+  `df`      = ph_test$table[, "df"],
+  `p-value` = round(ph_test$table[, "p"],     4),
+  check.names = FALSE
+)
+kable(ph_df,
+      caption = "Table 6. Schoenfeld residual test for the proportional hazards assumption.")
+
+write.csv(ph_df, here("results", "p2_table6_ph_assumption.csv"), row.names = FALSE)
+```
+
+**Interpretation:** Non-significant p-values (p > 0.05) for both predictors and in the global test indicate that the proportional hazards assumption is satisfied. The hazard ratios for Age and log_IL10 can therefore be interpreted as constant over the follow-up period.
+
+---
+
+# 8. Conclusion
+
+This survival analysis of 92 COVID-19 patients identified age and IL-10 as the strongest predictors of time to death. The Kaplan–Meier analysis showed that overall survival remained above 75% throughout the 22-day observation window, with the median survival time not reached, reflecting the relatively low event rate (11/92, 12%) and short follow-up period. Among the four stratified comparisons, age group showed the most signal (log-rank p = 0.056), while ICU admission, sex, and IL-6 level did not reach significance — a finding attributable to the low statistical power of this dataset rather than absence of true clinical effects.
+
+The final Cox proportional hazards model (Age + log_IL10) was selected via systematic AIC comparison of all Age + cytokine candidate models, avoiding ad hoc predictor selection. Both predictors were individually significant: each additional year of age increased the hazard by ~8% (HR = 1.084, p = 0.035), and each unit increase in log IL-10 nearly tripled the hazard (HR = 2.97, p = 0.009). IL-10 elevation in severe COVID-19 is a marker of immune dysregulation — the immune system upregulates this anti-inflammatory cytokine in response to the cytokine storm, and its elevation paradoxically signals worse outcomes rather than protection.
+
+These findings should be interpreted as exploratory. With only 11 events, the study is underpowered for confirmatory inference, confidence intervals are wide, and the selected model requires validation in a larger cohort. Clinically, the results support age-based risk stratification and suggest that early IL-10 monitoring may help identify patients at elevated risk of mortality.
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```

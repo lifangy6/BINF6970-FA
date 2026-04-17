@@ -1,0 +1,5 @@
+"Stratification variable","Chi-squared","df","p-value"
+"ICU Admission (Yes vs. No)",0,1,0.9959
+"Age Group (≥60 vs. <60 years)",3.655,1,0.0559
+"Sex (Male vs. Female)",0.174,1,0.6762
+"IL-6 Level (High vs. Low)",2.629,1,0.1049
